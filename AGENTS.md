@@ -30,7 +30,7 @@ Makefile                           # Local build-all targets
 
 ## Build System
 
-- **Single input**: `nixpkgs` (nixos-26.05)
+- **Inputs**: `nixpkgs` (nixos-26.11), with a temporary nixpkgs 26.05 Darwin pin for x86_64-darwin only; support ends with 26.05 at the end of 2026.
 - **Supported systems**: x86_64-linux, x86_64-darwin, aarch64-linux, aarch64-darwin
 - **Dev shell**: `nixfmt-rfc-style` (formatter) + `nixd` (LSP)
 
@@ -89,7 +89,7 @@ When updating a package version, follow the 4-step process in `docs/update-pkg.m
 
 Integration test in `nixos/tests/any-sync-test.nix`:
 - 2 NixOS VMs (server + client)
-- Server runs all 5 Any-Sync services + MongoDB, Redis, MinIO
+- Server runs all 5 Any-Sync services + MongoDB, Redis, Garage (test S3 backend)
 - Client validates connectivity via `any-sync-netcheck`
 - Run with `nix flake check`
 
@@ -106,4 +106,4 @@ Integration test in `nixos/tests/any-sync-test.nix`:
 The Any-Sync stack requires:
 - **MongoDB** - storage backend for consensus and coordinator
 - **Redis** (with RedisBloom module in production) - indexing for filenode
-- **S3-compatible storage** (MinIO or similar) - file storage backend
+- **S3-compatible storage** (MinIO or similar) - file storage backend. Deployments relying on local MinIO startup must add both `Wants=minio.service` and `After=minio.service` to the filenode unit.

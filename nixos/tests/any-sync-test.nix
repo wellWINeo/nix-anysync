@@ -167,7 +167,8 @@ pkgs.testers.nixosTest {
   };
 
   nodes = {
-    server = {
+    server = { pkgs, lib, ... }: {
+      virtualisation.diskSize = 2 * 1024;
 
       imports = with nixosModules; [
         any-sync-consensus
@@ -233,15 +234,34 @@ pkgs.testers.nixosTest {
       };
       systemd.services.redis-anysync-files.wantedBy = lib.mkForce [ ];
 
-      services.minio = {
+      services.garage = {
         enable = true;
-        browser = false;
-        rootCredentialsFile = pkgs.writeText "minio-root-credentials" ''
-          MINIO_ROOT_USER=minioAccess
-          MINIO_ROOT_PASSWORD=minioSecret
-        '';
+        package = pkgs.garage_2;
+        extraEnvironment = {
+          GARAGE_DEFAULT_ACCESS_KEY = "garageTestAccessKey";
+          GARAGE_DEFAULT_SECRET_KEY = "garage-test-secret-key-for-tests";
+          GARAGE_DEFAULT_BUCKET = "any-sync-test-bucket";
+        };
+        settings = {
+          replication_factor = 1;
+          consistency_mode = "consistent";
+          rpc_bind_addr = "[::]:3901";
+          rpc_public_addr = "[::1]:3901";
+          rpc_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+          s3_api = {
+            s3_region = "us-east-1";
+            api_bind_addr = "[::]:9000";
+            root_domain = ".s3.garage";
+          };
+        };
       };
-      systemd.services.minio.wantedBy = lib.mkForce [ ];
+      systemd.services.garage.wantedBy = lib.mkForce [ ];
+      systemd.services.garage.serviceConfig.ExecStart =
+        lib.mkForce "${pkgs.garage_2}/bin/garage server --single-node --default-bucket";
+      systemd.services.any-sync-filenode = {
+        wants = [ "garage.service" ];
+        after = [ "garage.service" ];
+      };
 
       services.any-sync-consensus = {
         enable = true;
@@ -308,16 +328,16 @@ pkgs.testers.nixosTest {
           };
 
           s3Store = {
-            bucket = "minio-bucket";
-            indexBucket = "minio-bucket";
+            bucket = "any-sync-test-bucket";
+            indexBucket = "any-sync-test-bucket";
             maxThreads = 16;
             profile = "default";
             region = "us-east-1";
             endpoint = "http://127.0.0.1:9000";
             forcePathStyle = true;
             credentials = {
-              accessKey = "minioAccess";
-              secretKey = "minioSecret";
+              accessKey = "garageTestAccessKey";
+              secretKey = "garage-test-secret-key-for-tests";
             };
           };
 
@@ -387,11 +407,12 @@ pkgs.testers.nixosTest {
       environment.systemPackages = [
         pkgs.mongosh
         pkgs.valkey
-        pkgs.minio-client
+        pkgs.awscli2
+        pkgs.netcat-openbsd
       ];
     };
 
-    client = {
+    client = { pkgs, lib, ... }: {
       imports = [
         nixosModules.any-sync-consensus
         nixosModules.any-sync-coordinator
@@ -442,6 +463,8 @@ pkgs.testers.nixosTest {
   };
 
   testScript = ''
+    import re
+
     def assert_unit_relation(property_name, unit, dependency):
         relations = server.succeed(
             f"systemctl show --property={property_name} --value {unit}"
@@ -458,7 +481,7 @@ pkgs.testers.nixosTest {
     for backend in (
         "mongodb.service",
         "redis-anysync-files.service",
-        "minio.service",
+        "garage.service",
     ):
         assert backend not in multi_user_wants, (
             f"{backend} unexpectedly wanted directly by multi-user.target"
@@ -476,9 +499,16 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 PING | grep -qx PONG")
     server.succeed("valkey-cli -p 6379 BF.ADD anysync-test-bloom probe | grep -qx 1")
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
-    server.wait_for_unit("minio.service")
-    server.wait_for_open_port(9000)
-    server.succeed("export MC_CONFIG_DIR=/tmp/mc; mc alias set local http://127.0.0.1:9000 minioAccess minioSecret; mc mb --ignore-existing local/minio-bucket; printf any-sync-test > /tmp/probe; mc cp /tmp/probe local/minio-bucket/probe; mc cp local/minio-bucket/probe /tmp/probe-downloaded; cmp -s /tmp/probe /tmp/probe-downloaded")
+    aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1"
+    aws = "timeout --foreground --signal=KILL 10s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
+    server.succeed(
+        f"export {aws_env}; timeout --signal=KILL 60s bash -c 'while true; do systemctl is-active --quiet garage && timeout --foreground --signal=KILL 5s nc -z -w 2 127.0.0.1 9000 && {aws} s3api head-bucket --bucket any-sync-test-bucket >/dev/null 2>&1 && exit 0; sleep 1; done'",
+        timeout=65,
+    )
+    server.succeed(f"export {aws_env}; printf any-sync-test > /tmp/probe && {aws} s3api put-object --bucket any-sync-test-bucket --key probe --body /tmp/probe && {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded && cmp -s /tmp/probe /tmp/probe-downloaded")
+    status, output = server.execute(f"export {aws_env}; export AWS_SECRET_ACCESS_KEY=wrong-secret-key-for-tests; {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded 2>&1")
+    assert status != 0, output
+    assert re.fullmatch(r"An error occurred \(AccessDenied\) when calling the GetObject operation( \(reached max retries: 0\))?: Forbidden: Invalid signature", output.strip()), output
 
     client.copy_from_host("${clientConfigPath}", "/tmp/any-sync-client.yml")
     client.copy_from_host("${unreachableClientConfigPath}", "/tmp/unreachable-client.yml")
@@ -494,6 +524,11 @@ pkgs.testers.nixosTest {
     client.succeed("id -gn any-sync-default-group-test | grep -qx any-sync")
     client.succeed("systemctl show --property=User --value any-sync-filenode.service | grep -qx any-sync-default-group-test")
     client.succeed("systemctl show --property=Group --value any-sync-filenode.service | grep -qx any-sync")
+
+    for property_name in ("Wants", "After"):
+        relations = client.succeed(f"systemctl show --property={property_name} --value any-sync-filenode.service").split()
+        for provider in ("minio.service", "garage.service"):
+            assert provider not in relations, (property_name, provider, relations)
 
     # Wait for services to be up
     server.wait_for_unit("any-sync-consensus.service");
@@ -555,7 +590,7 @@ pkgs.testers.nixosTest {
         ("any-sync-coordinator.service", "mongodb.service"),
         ("any-sync-coordinator.service", "any-sync-consensus.service"),
         ("any-sync-filenode.service", "redis-anysync-files.service"),
-        ("any-sync-filenode.service", "minio.service"),
+        ("any-sync-filenode.service", "garage.service"),
         ("any-sync-filenode.service", "any-sync-consensus.service"),
         ("any-sync-filenode.service", "any-sync-coordinator.service"),
     ]
