@@ -501,7 +501,7 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 PING | grep -qx PONG")
     server.succeed("valkey-cli -p 6379 BF.ADD anysync-test-bloom probe | grep -qx 1")
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
-    aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1"
+    aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost"
     aws = "timeout --foreground --signal=KILL 10s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
     def wait_for_garage(command, http_diagnostic=False):
         try:
