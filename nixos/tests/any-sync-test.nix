@@ -408,6 +408,7 @@ pkgs.testers.nixosTest {
         pkgs.mongosh
         pkgs.valkey
         pkgs.awscli2
+        pkgs.curl
         pkgs.netcat-openbsd
       ];
     };
@@ -502,10 +503,17 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
     aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1"
     aws = "timeout --foreground --signal=KILL 10s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
-    def wait_for_garage(command):
+    def wait_for_garage(command, http_diagnostic=False):
         try:
             server.wait_until_succeeds(f"( {command} ) > /dev/null 2>&1", timeout=60)
         except RequestedAssertionFailed as error:
+            try:
+                if http_diagnostic and str(error).startswith("action timed out after "):
+                    http = "curl -q --noproxy '*' --verbose --head --max-time 5 --output /dev/null --write-out '\\n[HTTP status=%{http_code}]\\n' http://127.0.0.1:9000/any-sync-test-bucket"
+                    _, output = server.execute(f"set +e; {{ ( {http} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>&1 | {{ head -c 8192; cat >/dev/null; }}", timeout=20)
+                    log.info(f"Garage HTTP diagnostic:\n{output}")
+            except Exception:
+                pass
             try:
                 if str(error).startswith("action timed out after "):
                     # Drain the rest so a verbose probe does not receive SIGPIPE.
@@ -517,7 +525,7 @@ pkgs.testers.nixosTest {
 
     wait_for_garage("systemctl is-active garage.service")
     wait_for_garage("timeout --foreground --signal=KILL 5s nc -z -v -w 2 127.0.0.1 9000")
-    wait_for_garage(f"export {aws_env}; {aws} s3api head-bucket --bucket any-sync-test-bucket")
+    wait_for_garage(f"export {aws_env}; {aws} s3api head-bucket --bucket any-sync-test-bucket", http_diagnostic=True)
     server.succeed(f"export {aws_env}; printf any-sync-test > /tmp/probe && {aws} s3api put-object --bucket any-sync-test-bucket --key probe --body /tmp/probe && {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded && cmp -s /tmp/probe /tmp/probe-downloaded")
     status, output = server.execute(f"export {aws_env}; export AWS_SECRET_ACCESS_KEY=wrong-secret-key-for-tests; {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded 2>&1")
     assert status != 0, output
