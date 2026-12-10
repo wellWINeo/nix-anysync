@@ -501,10 +501,19 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
     aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1"
     aws = "timeout --foreground --signal=KILL 10s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
-    server.succeed(
-        f"export {aws_env}; timeout --signal=KILL 60s bash -c 'while true; do systemctl is-active --quiet garage && timeout --foreground --signal=KILL 5s nc -z -w 2 127.0.0.1 9000 && {aws} s3api head-bucket --bucket any-sync-test-bucket >/dev/null 2>&1 && exit 0; sleep 1; done'",
-        timeout=65,
-    )
+    def wait_for_garage(command):
+        try:
+            server.wait_until_succeeds(f"( {command} ) > /tmp/garage-readiness-output 2>&1", timeout=60)
+        except Exception:
+            try:
+                print(server.succeed("cat /tmp/garage-readiness-output"))
+            except Exception:
+                pass
+            raise
+
+    wait_for_garage("systemctl is-active garage.service")
+    wait_for_garage("timeout --foreground --signal=KILL 5s nc -z -v -w 2 127.0.0.1 9000")
+    wait_for_garage(f"export {aws_env}; {aws} s3api head-bucket --bucket any-sync-test-bucket")
     server.succeed(f"export {aws_env}; printf any-sync-test > /tmp/probe && {aws} s3api put-object --bucket any-sync-test-bucket --key probe --body /tmp/probe && {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded && cmp -s /tmp/probe /tmp/probe-downloaded")
     status, output = server.execute(f"export {aws_env}; export AWS_SECRET_ACCESS_KEY=wrong-secret-key-for-tests; {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded 2>&1")
     assert status != 0, output
