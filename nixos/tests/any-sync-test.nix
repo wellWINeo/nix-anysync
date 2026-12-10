@@ -464,6 +464,7 @@ pkgs.testers.nixosTest {
 
   testScript = ''
     import re
+    from test_driver.errors import RequestedAssertionFailed
 
     def assert_unit_relation(property_name, unit, dependency):
         relations = server.succeed(
@@ -503,10 +504,13 @@ pkgs.testers.nixosTest {
     aws = "timeout --foreground --signal=KILL 10s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
     def wait_for_garage(command):
         try:
-            server.wait_until_succeeds(f"( {command} ) > /tmp/garage-readiness-output 2>&1", timeout=60)
-        except Exception:
+            server.wait_until_succeeds(f"( {command} ) > /dev/null 2>&1", timeout=60)
+        except RequestedAssertionFailed as error:
             try:
-                print(server.succeed("cat /tmp/garage-readiness-output"))
+                if str(error).startswith("action timed out after "):
+                    # Drain the rest so a verbose probe does not receive SIGPIPE.
+                    _, output = server.execute(f"set +e; {{ ( {command} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>&1 | {{ head -c 8192; cat >/dev/null; }}", timeout=20)
+                    log.info(f"Garage readiness diagnostic:\n{output}")
             except Exception:
                 pass
             raise
