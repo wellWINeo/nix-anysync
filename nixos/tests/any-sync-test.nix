@@ -408,6 +408,7 @@ pkgs.testers.nixosTest {
         pkgs.mongosh
         pkgs.valkey
         pkgs.awscli2
+        pkgs.strace
         pkgs.curl
         pkgs.netcat-openbsd
       ];
@@ -509,16 +510,78 @@ pkgs.testers.nixosTest {
         except RequestedAssertionFailed as error:
             try:
                 if http_diagnostic and str(error).startswith("action timed out after "):
-                    http = "curl -q --noproxy '*' --verbose --head --max-time 5 --output /dev/null --write-out '\\n[HTTP status=%{http_code}]\\n' http://127.0.0.1:9000/any-sync-test-bucket"
-                    _, output = server.execute(f"set +e; {{ ( {http} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>&1 | {{ head -c 8192; cat >/dev/null; }}", timeout=20)
-                    log.info(f"Garage HTTP diagnostic:\n{output}")
+                    http = "curl -q --noproxy '*' --silent --head --max-time 5 --output /dev/null --write-out '\\n[HTTP status=%{http_code}]\\n' http://127.0.0.1:9000/any-sync-test-bucket 2>/dev/null"
+                    _, output = server.execute(f"set +e; {{ ( {http} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null | {{ head -c 8192; cat >/dev/null; }} 2>/dev/null", timeout=20)
+                    match = re.fullmatch(r"\s*\[HTTP status=([0-9]{3})\]\s*\[probe exit=([0-9]+)\]\s*", output)
+                    if match:
+                        log.info(f"Garage HTTP diagnostic: HTTP status={match.group(1)}, probe exit={match.group(2)}")
+                    else:
+                        log.info("Garage HTTP diagnostic output unavailable")
             except Exception:
                 pass
             try:
+                if http_diagnostic and str(error).startswith("action timed out after "):
+                    _, output = server.execute(
+                        f"exec 2>/dev/null; export {aws_env}; " + """
+                        set +e
+                        for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+                          if printenv "$name" >/dev/null; then
+                            echo "$name=present"
+                          else
+                            echo "$name=absent"
+                          fi
+                        done
+                        memory_counters() {
+                          echo "[memory pressure]"
+                          head -c 4096 /proc/pressure/memory
+                          echo "[OOM counters]"
+                          grep -E '^(oom_kill|pgscan_kswapd|pgscan_direct) ' /proc/vmstat
+                          cg=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+                          for file in memory.events memory.pressure; do
+                            echo "[cgroup $file]"
+                            head -c 4096 "/sys/fs/cgroup$cg/$file"
+                          done
+                        }
+                        memory_counters
+                        echo "[trace probe]"
+                        (ulimit -f 2048; timeout --foreground --signal=KILL 15s \\
+                          strace --kill-on-exit -f -tt -T -o /run/garage-aws.strace \\
+                            -e trace=execve,execveat,connect,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,futex,wait4,waitid,nanosleep,clock_nanosleep \\
+                            """ + aws + """ s3api head-bucket --bucket any-sync-test-bucket >/dev/null 2>&1)
+                        echo "[trace probe exit=$?]"
+                        memory_counters
+                        if [ -s /run/garage-aws.strace ]; then
+                          echo "[trace, first 16384 bytes]"
+                          head -c 16384 /run/garage-aws.strace
+                          echo "[trace, last 8192 bytes]"
+                          tail -c 8192 /run/garage-aws.strace
+                        else
+                          echo "[strace trace unavailable/empty; stderr suppressed]"
+                        fi
+                        """, timeout=25
+                    )
+                    log.info(f"Garage AWS trace diagnostic:\n{output}")
+            except Exception:
+                try:
+                    log.info("Garage AWS trace diagnostic failed or timed out; preserving original failure")
+                except Exception:
+                    pass
+            try:
                 if str(error).startswith("action timed out after "):
-                    # Drain the rest so a verbose probe does not receive SIGPIPE.
-                    _, output = server.execute(f"set +e; {{ ( {command} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>&1 | {{ head -c 8192; cat >/dev/null; }}", timeout=20)
-                    log.info(f"Garage readiness diagnostic:\n{output}")
+                    if http_diagnostic:
+                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=20)
+                        match = re.fullmatch(r"\s*\[probe exit=([0-9]+)\]\s*", output)
+                        if match:
+                            log.info(f"Garage readiness diagnostic: probe exit={match.group(1)}")
+                        else:
+                            log.info("Garage readiness diagnostic output unavailable")
+                    else:
+                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=20)
+                        match = re.fullmatch(r"\s*\[probe exit=([0-9]+)\]\s*", output)
+                        if match:
+                            log.info(f"Garage readiness diagnostic: probe exit={match.group(1)}")
+                        else:
+                            log.info("Garage readiness diagnostic output unavailable")
             except Exception:
                 pass
             raise
