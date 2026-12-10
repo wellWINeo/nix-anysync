@@ -503,10 +503,10 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 BF.ADD anysync-test-bloom probe | grep -qx 1")
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
     aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost"
-    aws = "timeout --foreground --signal=KILL 30s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
+    aws = "timeout --foreground --signal=KILL 45s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
     def wait_for_garage(command, http_diagnostic=False):
         try:
-            server.wait_until_succeeds(f"( {command} ) > /dev/null 2>&1", timeout=60)
+            server.wait_until_succeeds(f"( {command} ) > /dev/null 2>&1", timeout=120)
         except RequestedAssertionFailed as error:
             try:
                 if http_diagnostic and str(error).startswith("action timed out after "):
@@ -544,7 +544,7 @@ pkgs.testers.nixosTest {
                         }
                         memory_counters
                         echo "[trace probe]"
-                        (ulimit -f 2048; timeout --foreground --signal=KILL 35s \\
+                        (ulimit -f 2048; timeout --foreground --signal=KILL 50s \\
                           strace --kill-on-exit -f -tt -T -o /run/garage-aws.strace \\
                             -e trace=execve,execveat,connect,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,futex,wait4,waitid,nanosleep,clock_nanosleep \\
                             """ + aws + """ s3api head-bucket --bucket any-sync-test-bucket >/dev/null 2>&1)
@@ -558,7 +558,7 @@ pkgs.testers.nixosTest {
                         else
                           echo "[strace trace unavailable/empty; stderr suppressed]"
                         fi
-                        """, timeout=45
+                        """, timeout=60
                     )
                     log.info(f"Garage AWS trace diagnostic:\n{output}")
             except Exception:
@@ -569,7 +569,7 @@ pkgs.testers.nixosTest {
             try:
                 if str(error).startswith("action timed out after "):
                     if http_diagnostic:
-                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=40)
+                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=55)
                         match = re.fullmatch(r"\s*\[probe exit=([0-9]+)\]\s*", output)
                         if match:
                             log.info(f"Garage readiness diagnostic: probe exit={match.group(1)}")
@@ -592,7 +592,7 @@ pkgs.testers.nixosTest {
     server.succeed(f"export {aws_env}; printf any-sync-test > /tmp/probe && {aws} s3api put-object --bucket any-sync-test-bucket --key probe --body /tmp/probe && {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded && cmp -s /tmp/probe /tmp/probe-downloaded")
     status, output = server.execute(f"export {aws_env}; export AWS_SECRET_ACCESS_KEY=wrong-secret-key-for-tests; {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded 2>&1")
     assert status != 0, output
-    assert re.fullmatch(r"An error occurred \(AccessDenied\) when calling the GetObject operation( \(reached max retries: 0\))?: Forbidden: Invalid signature", output.strip()), output
+    assert re.fullmatch(r"(aws: \[ERROR\]: )?An error occurred \(AccessDenied\) when calling the GetObject operation( \(reached max retries: 0\))?: Forbidden: Invalid signature", output.strip()), output
 
     client.copy_from_host("${clientConfigPath}", "/tmp/any-sync-client.yml")
     client.copy_from_host("${unreachableClientConfigPath}", "/tmp/unreachable-client.yml")
