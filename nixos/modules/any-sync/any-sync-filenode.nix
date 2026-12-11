@@ -52,13 +52,11 @@ in
         after = [
           "network.target"
           "redis-anysync-files.service"
-          "minio.service"
           "any-sync-consensus.service"
           "any-sync-coordinator.service"
         ];
         wants = [
           "redis-anysync-files.service"
-          "minio.service"
           "any-sync-consensus.service"
           "any-sync-coordinator.service"
         ];

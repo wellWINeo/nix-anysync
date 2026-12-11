@@ -167,7 +167,8 @@ pkgs.testers.nixosTest {
   };
 
   nodes = {
-    server = {
+    server = { pkgs, lib, ... }: {
+      virtualisation.diskSize = 2 * 1024;
 
       imports = with nixosModules; [
         any-sync-consensus
@@ -233,15 +234,34 @@ pkgs.testers.nixosTest {
       };
       systemd.services.redis-anysync-files.wantedBy = lib.mkForce [ ];
 
-      services.minio = {
+      services.garage = {
         enable = true;
-        browser = false;
-        rootCredentialsFile = pkgs.writeText "minio-root-credentials" ''
-          MINIO_ROOT_USER=minioAccess
-          MINIO_ROOT_PASSWORD=minioSecret
-        '';
+        package = pkgs.garage_2;
+        extraEnvironment = {
+          GARAGE_DEFAULT_ACCESS_KEY = "garageTestAccessKey";
+          GARAGE_DEFAULT_SECRET_KEY = "garage-test-secret-key-for-tests";
+          GARAGE_DEFAULT_BUCKET = "any-sync-test-bucket";
+        };
+        settings = {
+          replication_factor = 1;
+          consistency_mode = "consistent";
+          rpc_bind_addr = "[::]:3901";
+          rpc_public_addr = "[::1]:3901";
+          rpc_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+          s3_api = {
+            s3_region = "us-east-1";
+            api_bind_addr = "[::]:9000";
+            root_domain = ".s3.garage";
+          };
+        };
       };
-      systemd.services.minio.wantedBy = lib.mkForce [ ];
+      systemd.services.garage.wantedBy = lib.mkForce [ ];
+      systemd.services.garage.serviceConfig.ExecStart =
+        lib.mkForce "${pkgs.garage_2}/bin/garage server --single-node --default-bucket";
+      systemd.services.any-sync-filenode = {
+        wants = [ "garage.service" ];
+        after = [ "garage.service" ];
+      };
 
       services.any-sync-consensus = {
         enable = true;
@@ -308,16 +328,16 @@ pkgs.testers.nixosTest {
           };
 
           s3Store = {
-            bucket = "minio-bucket";
-            indexBucket = "minio-bucket";
+            bucket = "any-sync-test-bucket";
+            indexBucket = "any-sync-test-bucket";
             maxThreads = 16;
             profile = "default";
             region = "us-east-1";
             endpoint = "http://127.0.0.1:9000";
             forcePathStyle = true;
             credentials = {
-              accessKey = "minioAccess";
-              secretKey = "minioSecret";
+              accessKey = "garageTestAccessKey";
+              secretKey = "garage-test-secret-key-for-tests";
             };
           };
 
@@ -387,11 +407,14 @@ pkgs.testers.nixosTest {
       environment.systemPackages = [
         pkgs.mongosh
         pkgs.valkey
-        pkgs.minio-client
+        pkgs.awscli2
+        pkgs.strace
+        pkgs.curl
+        pkgs.netcat-openbsd
       ];
     };
 
-    client = {
+    client = { pkgs, lib, ... }: {
       imports = [
         nixosModules.any-sync-consensus
         nixosModules.any-sync-coordinator
@@ -442,6 +465,9 @@ pkgs.testers.nixosTest {
   };
 
   testScript = ''
+    import re
+    from test_driver.errors import RequestedAssertionFailed
+
     def assert_unit_relation(property_name, unit, dependency):
         relations = server.succeed(
             f"systemctl show --property={property_name} --value {unit}"
@@ -458,7 +484,7 @@ pkgs.testers.nixosTest {
     for backend in (
         "mongodb.service",
         "redis-anysync-files.service",
-        "minio.service",
+        "garage.service",
     ):
         assert backend not in multi_user_wants, (
             f"{backend} unexpectedly wanted directly by multi-user.target"
@@ -476,9 +502,97 @@ pkgs.testers.nixosTest {
     server.succeed("valkey-cli -p 6379 PING | grep -qx PONG")
     server.succeed("valkey-cli -p 6379 BF.ADD anysync-test-bloom probe | grep -qx 1")
     server.succeed("valkey-cli -p 6379 BF.EXISTS anysync-test-bloom probe | grep -qx 1")
-    server.wait_for_unit("minio.service")
-    server.wait_for_open_port(9000)
-    server.succeed("export MC_CONFIG_DIR=/tmp/mc; mc alias set local http://127.0.0.1:9000 minioAccess minioSecret; mc mb --ignore-existing local/minio-bucket; printf any-sync-test > /tmp/probe; mc cp /tmp/probe local/minio-bucket/probe; mc cp local/minio-bucket/probe /tmp/probe-downloaded; cmp -s /tmp/probe /tmp/probe-downloaded")
+    aws_env = "AWS_ACCESS_KEY_ID=garageTestAccessKey AWS_SECRET_ACCESS_KEY=garage-test-secret-key-for-tests AWS_DEFAULT_REGION=us-east-1 AWS_MAX_ATTEMPTS=1 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost"
+    aws = "timeout --foreground --signal=KILL 45s aws --cli-error-format legacy --cli-connect-timeout 5 --cli-read-timeout 5 --endpoint-url http://127.0.0.1:9000"
+    def wait_for_garage(command, http_diagnostic=False):
+        try:
+            server.wait_until_succeeds(f"( {command} ) > /dev/null 2>&1", timeout=120)
+        except RequestedAssertionFailed as error:
+            try:
+                if http_diagnostic and str(error).startswith("action timed out after "):
+                    http = "curl -q --noproxy '*' --silent --head --max-time 5 --output /dev/null --write-out '\\n[HTTP status=%{http_code}]\\n' http://127.0.0.1:9000/any-sync-test-bucket 2>/dev/null"
+                    _, output = server.execute(f"set +e; {{ ( {http} ); rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null | {{ head -c 8192; cat >/dev/null; }} 2>/dev/null", timeout=20)
+                    match = re.fullmatch(r"\s*\[HTTP status=([0-9]{3})\]\s*\[probe exit=([0-9]+)\]\s*", output)
+                    if match:
+                        log.info(f"Garage HTTP diagnostic: HTTP status={match.group(1)}, probe exit={match.group(2)}")
+                    else:
+                        log.info("Garage HTTP diagnostic output unavailable")
+            except Exception:
+                pass
+            try:
+                if http_diagnostic and str(error).startswith("action timed out after "):
+                    _, output = server.execute(
+                        f"exec 2>/dev/null; export {aws_env}; " + """
+                        set +e
+                        for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
+                          if printenv "$name" >/dev/null; then
+                            echo "$name=present"
+                          else
+                            echo "$name=absent"
+                          fi
+                        done
+                        memory_counters() {
+                          echo "[memory pressure]"
+                          head -c 4096 /proc/pressure/memory
+                          echo "[OOM counters]"
+                          grep -E '^(oom_kill|pgscan_kswapd|pgscan_direct) ' /proc/vmstat
+                          cg=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+                          for file in memory.events memory.pressure; do
+                            echo "[cgroup $file]"
+                            head -c 4096 "/sys/fs/cgroup$cg/$file"
+                          done
+                        }
+                        memory_counters
+                        echo "[trace probe]"
+                        (ulimit -f 2048; timeout --foreground --signal=KILL 50s \\
+                          strace --kill-on-exit -f -tt -T -o /run/garage-aws.strace \\
+                            -e trace=execve,execveat,connect,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,futex,wait4,waitid,nanosleep,clock_nanosleep \\
+                            """ + aws + """ s3api head-bucket --bucket any-sync-test-bucket >/dev/null 2>&1)
+                        echo "[trace probe exit=$?]"
+                        memory_counters
+                        if [ -s /run/garage-aws.strace ]; then
+                          echo "[trace, first 16384 bytes]"
+                          head -c 16384 /run/garage-aws.strace
+                          echo "[trace, last 8192 bytes]"
+                          tail -c 8192 /run/garage-aws.strace
+                        else
+                          echo "[strace trace unavailable/empty; stderr suppressed]"
+                        fi
+                        """, timeout=60
+                    )
+                    log.info(f"Garage AWS trace diagnostic:\n{output}")
+            except Exception:
+                try:
+                    log.info("Garage AWS trace diagnostic failed or timed out; preserving original failure")
+                except Exception:
+                    pass
+            try:
+                if str(error).startswith("action timed out after "):
+                    if http_diagnostic:
+                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=55)
+                        match = re.fullmatch(r"\s*\[probe exit=([0-9]+)\]\s*", output)
+                        if match:
+                            log.info(f"Garage readiness diagnostic: probe exit={match.group(1)}")
+                        else:
+                            log.info("Garage readiness diagnostic output unavailable")
+                    else:
+                        _, output = server.execute(f"set +e; {{ ( {command} ) >/dev/null 2>&1; rc=$?; printf '\\n[probe exit=%s]\\n' \"$rc\"; }} 2>/dev/null", timeout=20)
+                        match = re.fullmatch(r"\s*\[probe exit=([0-9]+)\]\s*", output)
+                        if match:
+                            log.info(f"Garage readiness diagnostic: probe exit={match.group(1)}")
+                        else:
+                            log.info("Garage readiness diagnostic output unavailable")
+            except Exception:
+                pass
+            raise
+
+    wait_for_garage("systemctl is-active garage.service")
+    wait_for_garage("timeout --foreground --signal=KILL 5s nc -z -v -w 2 127.0.0.1 9000")
+    wait_for_garage(f"export {aws_env}; {aws} s3api head-bucket --bucket any-sync-test-bucket", http_diagnostic=True)
+    server.succeed(f"export {aws_env}; printf any-sync-test > /tmp/probe && {aws} s3api put-object --bucket any-sync-test-bucket --key probe --body /tmp/probe && {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded && cmp -s /tmp/probe /tmp/probe-downloaded")
+    status, output = server.execute(f"export {aws_env}; export AWS_SECRET_ACCESS_KEY=wrong-secret-key-for-tests; {aws} s3api get-object --bucket any-sync-test-bucket --key probe /tmp/probe-downloaded 2>&1")
+    assert status != 0, output
+    assert re.fullmatch(r"(aws: \[ERROR\]: )?An error occurred \(AccessDenied\) when calling the GetObject operation( \(reached max retries: 0\))?: Forbidden: Invalid signature", output.strip()), output
 
     client.copy_from_host("${clientConfigPath}", "/tmp/any-sync-client.yml")
     client.copy_from_host("${unreachableClientConfigPath}", "/tmp/unreachable-client.yml")
@@ -494,6 +608,11 @@ pkgs.testers.nixosTest {
     client.succeed("id -gn any-sync-default-group-test | grep -qx any-sync")
     client.succeed("systemctl show --property=User --value any-sync-filenode.service | grep -qx any-sync-default-group-test")
     client.succeed("systemctl show --property=Group --value any-sync-filenode.service | grep -qx any-sync")
+
+    for property_name in ("Wants", "After"):
+        relations = client.succeed(f"systemctl show --property={property_name} --value any-sync-filenode.service").split()
+        for provider in ("minio.service", "garage.service"):
+            assert provider not in relations, (property_name, provider, relations)
 
     # Wait for services to be up
     server.wait_for_unit("any-sync-consensus.service");
@@ -555,7 +674,7 @@ pkgs.testers.nixosTest {
         ("any-sync-coordinator.service", "mongodb.service"),
         ("any-sync-coordinator.service", "any-sync-consensus.service"),
         ("any-sync-filenode.service", "redis-anysync-files.service"),
-        ("any-sync-filenode.service", "minio.service"),
+        ("any-sync-filenode.service", "garage.service"),
         ("any-sync-filenode.service", "any-sync-consensus.service"),
         ("any-sync-filenode.service", "any-sync-coordinator.service"),
     ]
