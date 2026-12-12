@@ -54,7 +54,9 @@ jobs:
           if [[ '${{ matrix.system }}' == *-linux ]]; then
             out=$(nix build --no-link --show-trace --print-build-logs --print-out-paths .#anytype-heart)
             test -x "$out/bin/anytypeHelper"
-            dependencies=$(env -u LD_LIBRARY_PATH ldd "$out/bin/anytypeHelper")
+            interpreter=$(readelf -lW "$out/bin/anytypeHelper" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+            test -x "$interpreter"
+            dependencies=$(env -u LD_LIBRARY_PATH "$interpreter" --list "$out/bin/anytypeHelper")
             printf '%s\n' "$dependencies"
             printf '%s\n' "$dependencies" | grep -E '^[[:space:]]*libzstd\.so\.1 => /nix/store/[^/[:space:]]+/lib/libzstd\.so\.1[[:space:]]+\(0x[[:xdigit:]]+\)$'
           fi

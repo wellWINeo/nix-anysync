@@ -23,8 +23,8 @@ let
   });
   zstd = if prev.lib.versionAtLeast prev.zstd.version "1.6" then zstdCompat else prev.zstd;
   tantivyCompat = prev.tantivy-go.override { zstd = zstdCompat; };
-  # buildGoModule runs Go tests before fixup can add the zstd runtime path.
-  zstdRpath = " -rpath ${prev.lib.getLib zstd}/lib";
+  # Go's internal linker does not preserve the cc wrapper's NIX_LDFLAGS rpath.
+  zstdLdflags = prev.lib.optionals prev.stdenv.hostPlatform.isLinux [ "-r=${prev.lib.getLib zstd}/lib" ];
   heart =
     if prev.lib.versionAtLeast prev.zstd.version "1.6" then
       prev.anytype-heart.override {
@@ -48,9 +48,7 @@ in
   anytype-heart = heart.overrideAttrs (oldAttrs: rec {
     version = "0.50.17";
     vendorHash = "sha256-n0fcWzUSv4AuAbepWPk5c8DldClQX+Juo3MLca+tLV4=";
-    env = oldAttrs.env // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
-      NIX_LDFLAGS = oldAttrs.env.NIX_LDFLAGS + zstdRpath;
-    };
+    ldflags = (oldAttrs.ldflags or [ ]) ++ zstdLdflags;
     src = final.fetchFromGitHub {
       owner = "anyproto";
       repo = "anytype-heart";
@@ -77,9 +75,7 @@ in
     };
     # Set vendorHash to null to force go mod tidy after go.mod modifications
     vendorHash = "sha256-ufOSCNpBExmuhqiFwyyyVbDNf3xr+m9m8mWw9gZc8r4=";
-    env = oldAttrs.env // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
-      NIX_LDFLAGS = oldAttrs.env.NIX_LDFLAGS + zstdRpath;
-    };
+    ldflags = (oldAttrs.ldflags or [ ]) ++ zstdLdflags;
     preBuild = oldAttrs.postPatch or "" + ''
       echo 'preBuild - rewriting go.mod'
       # Patch go.mod to use the locally patched anytype-heart source from nix store
