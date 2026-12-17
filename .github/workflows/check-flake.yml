@@ -24,3 +24,39 @@ jobs:
 
       - name: Evaluate flake outputs
         run: nix flake check --no-build --all-systems --show-trace
+
+  native-anytype-build:
+    name: Build Anytype packages (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            runner: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Build CLI and Linux Heart
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix build --no-link --show-trace --print-build-logs .#anytype-cli
+          if [[ '${{ matrix.system }}' == *-linux ]]; then
+            out=$(nix build --no-link --show-trace --print-build-logs --print-out-paths .#anytype-heart)
+            test -x "$out/bin/anytypeHelper"
+            interpreter=$(readelf -lW "$out/bin/anytypeHelper" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+            test -x "$interpreter"
+            dependencies=$(env -u LD_LIBRARY_PATH "$interpreter" --list "$out/bin/anytypeHelper")
+            printf '%s\n' "$dependencies"
+            printf '%s\n' "$dependencies" | grep -E '^[[:space:]]*libzstd\.so\.1 => /nix/store/[^/[:space:]]+/lib/libzstd\.so\.1[[:space:]]+\(0x[[:xdigit:]]+\)$'
+          fi
