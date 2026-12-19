@@ -10,7 +10,7 @@
 ###
 
 let
-  version = "0.13.6";
+  version = "0.14.1";
   maintainers = import ../../maintainers/maintainer-list.nix;
 in
 pkgs.buildGoModule {
@@ -21,10 +21,10 @@ pkgs.buildGoModule {
     owner = "anyproto";
     repo = "any-sync-node";
     tag = "v${version}";
-    sha256 = "sha256-mygVdyBM5UVAbjazn+287eBapLM4VrXcCFqWH5h+JLc=";
+    sha256 = "sha256-d6OcFdIQCLIGmLKfVc+ughuV2DFViZMtY0lZhs14PbM=";
   };
 
-  vendorHash = "sha256-3Iv6yT+UD1hfYwdOm8tw45I6EtXBXgHRrihTr/9GL0E=";
+  vendorHash = "sha256-IVrikmXPbUgdp1Ff2FQOjFSnO8i5SJIND/cq6lMoaWg=";
 
   postInstall = ''
     mv $out/bin/cmd $out/bin/any-sync-node
