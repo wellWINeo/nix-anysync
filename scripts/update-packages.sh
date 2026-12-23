@@ -48,6 +48,11 @@ while IFS=$'\t' read -r package version; do
   echo "::endgroup::"
 done <<< "$targets"
 
+paths+=("pkgs/any-sync/any-sync-tools.nix")
+echo '::group::Update any-sync-tools from upstream tags'
+GITHUB_OUTPUT=/dev/null bash "$script_dir/update-package.sh" any-sync-tools
+echo '::endgroup::'
+
 if git diff --quiet -- "${paths[@]}"; then
   echo "changed=false" >> "$GITHUB_OUTPUT"
 else

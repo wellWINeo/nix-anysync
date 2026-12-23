@@ -97,8 +97,8 @@ Integration test in `nixos/tests/any-sync-test.nix`:
 
 ## CI/CD
 
-- One daily workflow proposes a grouped PR for the four versions in Anytype's newest prod compatibility record
-- `any-sync-tools` is pinned to `0.7.0` and updated manually only (see docs/update-pkg.md)
+- One daily workflow groups all five packages in one PR: four exact versions from Anytype's newest prod compatibility record, then `any-sync-tools` via tag discovery (see docs/update-pkg.md)
+- Tools tag discovery does not establish compatibility; the full NixOS VM check still gates merging
 - Binary cache publishing to AWS is performed by trusted GitHub Actions (see docs/binary-cache.md)
 
 ## External Dependencies (Runtime)
