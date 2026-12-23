@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -6,6 +7,20 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "update-package.sh"
+PROD_URL = "https://puppetdoc.anytype.io/api/v1/prod-any-sync-compatible-versions/"
+NIX_UPDATE = ["shell", "--inputs-from", ".", "nixpkgs#nix-update", "--command", "nix-update", "--flake"]
+PROD_VERSIONS = {
+    "pkg::any-sync-consensusnode": "0.13.4",
+    "pkg::any-sync-coordinator": "0.13.5",
+    "pkg::any-sync-filenode": "0.13.6",
+    "pkg::any-sync-node": "0.13.7",
+}
+PROD_PACKAGES = {
+    "any-sync-consensus": "0.13.4",
+    "any-sync-coordinator": "0.13.5",
+    "any-sync-filenode": "0.13.6",
+    "any-sync-node": "0.13.7",
+}
 
 
 class UpdatePackageTest(unittest.TestCase):
@@ -16,8 +31,9 @@ class UpdatePackageTest(unittest.TestCase):
         self.package = self.root / "pkgs/any-sync/any-sync-node.nix"
         self.package.parent.mkdir(parents=True)
         self.package.write_text('version = "1";\n')
+        (self.package.parent / "any-sync-tools.nix").write_text('version = "0.7.0";\n')
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(["git", "add", str(self.package)], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "pkgs/any-sync"], cwd=self.root, check=True)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.output = self.root / "output"
@@ -26,12 +42,12 @@ class UpdatePackageTest(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
         }
 
-    def run_update(self, nix_body):
+    def run_update(self, nix_body, args=("any-sync-node", "0.13.7")):
         nix = self.bin / "nix"
-        nix.write_text("#!/bin/sh\nset -eu\n" + nix_body + "\n")
+        nix.write_text('#!/bin/sh\nset -eu\nprintf "%s\\n" "$@" >> nix-args\n' + nix_body + "\n")
         nix.chmod(0o755)
         return subprocess.run(
-            ["bash", str(SCRIPT), "any-sync-node"],
+            ["bash", str(SCRIPT), *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
@@ -55,16 +71,42 @@ class UpdatePackageTest(unittest.TestCase):
         self.assertIn("upstream error", result.stderr)
         self.assertFalse(self.output.exists())
 
-    def test_unexpected_package_is_rejected(self):
-        result = subprocess.run(
-            ["bash", str(SCRIPT), "../../other"],
-            cwd=self.root,
-            env=self.env,
-            capture_output=True,
-            text=True,
+    def test_tools_can_be_updated_manually_to_an_exact_version(self):
+        result = self.run_update(":", ("any-sync-tools", "0.7.0"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "nix-args").read_text().splitlines(),
+            NIX_UPDATE + ["--version=0.7.0", "any-sync-tools"],
         )
+
+    def test_only_tools_can_auto_discover_a_version(self):
+        result = self.run_update('''
+shift 7
+[ "$#" -eq 1 ] && [ "$1" = any-sync-tools ] || exit 1
+printf 'version = "0.8.0";\\n' > pkgs/any-sync/any-sync-tools.nix
+''', ("any-sync-tools",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "nix-args").read_text().splitlines(), NIX_UPDATE + ["any-sync-tools"])
+        self.assertEqual(self.output.read_text(), "changed=true\n")
+
+    def test_missing_or_invalid_version_does_not_invoke_nix(self):
+        cases = [(name,) for name in PROD_PACKAGES] + [
+            ("any-sync-tools", *args)
+            for args in [("",), ("latest",), ("v0.7.0",), ("0.7.0-rc.1",), ("0.7.0\n",), ("0.7.0", "extra")]
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = self.run_update(":", args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("version", result.stderr)
+                self.assertFalse((self.root / "nix-args").exists())
+                self.assertFalse(self.output.exists())
+
+    def test_unexpected_package_is_rejected(self):
+        result = self.run_update(":", ("../../other", "0.13.7"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unsupported package", result.stderr)
+        self.assertFalse((self.root / "nix-args").exists())
         self.assertFalse(self.output.exists())
 
 
@@ -73,39 +115,69 @@ class GroupedUpdateTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.packages = [
-            "any-sync-consensus", "any-sync-coordinator", "any-sync-filenode",
-            "any-sync-node", "any-sync-tools",
-        ]
-        package_dir = self.root / "pkgs/any-sync"
-        package_dir.mkdir(parents=True)
-        for name in self.packages:
-            (package_dir / f"{name}.nix").write_text('version = "1";\n')
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(["git", "add", "pkgs/any-sync"], cwd=self.root, check=True)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        nix = self.bin / "nix"
+        self.package_dir = self.root / "pkgs/any-sync"
+        self.package_dir.mkdir(parents=True)
+        for name, version in (PROD_PACKAGES | {"any-sync-tools": "0.7.0"}).items():
+            self.write_pin(name, version)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        curl = bin_dir / "curl"
+        curl.write_text('''#!/bin/sh
+set -eu
+printf '%s\\n' "$@" >> curl-args
+if [ "${FAIL_CURL:-}" = true ]; then echo "curl: timed out" >&2; exit 28; fi
+printf '%s' "$PROD_RESPONSE"
+''')
+        curl.chmod(0o755)
+        nix = bin_dir / "nix"
         nix.write_text('''#!/bin/sh
 set -eu
-for arg do package="$arg"; done
-printf '%s\\n' "$package" >> "$CALLS"
+printf '%s\\n' "$@" >> nix-args
+shift 7
+if [ "$#" -eq 1 ] && [ "$1" = any-sync-tools ]; then
+  package=$1
+  version=$TOOLS_TAG_VERSION
+elif [ "$#" -eq 2 ] && [ "${1#--version=}" != "$1" ] && [ "$2" != any-sync-tools ]; then
+  package=$2
+  version=${1#--version=}
+else
+  echo "expected an exact server version or tools tag discovery" >&2
+  exit 1
+fi
 if [ "$package" = "${FAIL_PACKAGE:-}" ]; then
   echo "update failed for $package" >&2
   exit 1
 fi
-case ",${CHANGED_PACKAGES:-}," in
-  *",$package,"*) printf 'version = "2";\\n' > "pkgs/any-sync/$package.nix" ;;
-esac
+printf 'version = "%s";\\n' "$version" > "pkgs/any-sync/$package.nix"
 ''')
         nix.chmod(0o755)
         self.output = self.root / "output"
-        self.calls = self.root / "calls"
         self.env = os.environ | {
-            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "GITHUB_OUTPUT": str(self.output),
-            "CALLS": str(self.calls),
+            "GIT_AUTHOR_NAME": "Test Maintainer",
+            "GIT_AUTHOR_EMAIL": "maintainer@example.invalid",
+            "GIT_COMMITTER_NAME": "Test Maintainer",
+            "GIT_COMMITTER_EMAIL": "maintainer@example.invalid",
+            "TOOLS_TAG_VERSION": "0.7.0",
+            "PROD_RESPONSE": json.dumps({
+                "10": PROD_VERSIONS | {"pkg::any-sync-filenode2": "not a version"},
+                "2": dict.fromkeys(PROD_VERSIONS, "9.9.9"),
+                "1": None,
+            }),
         }
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "pkgs/any-sync")
+        self.git("commit", "-qm", "Main already matches prod")
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", *args], cwd=self.root, env=self.env, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+
+    def write_pin(self, name, version):
+        (self.package_dir / f"{name}.nix").write_text(f'version = "{version}";\n')
 
     def run_update(self):
         return subprocess.run(
@@ -113,28 +185,116 @@ esac
             cwd=self.root, env=self.env, capture_output=True, text=True,
         )
 
-    def test_changes_to_multiple_packages_are_reported_as_one_update(self):
-        self.env["CHANGED_PACKAGES"] = "any-sync-consensus,any-sync-tools"
+    def assert_update_calls(self, *, discover_tools=True):
+        expected = [arg for name, version in PROD_PACKAGES.items()
+                    for arg in NIX_UPDATE + [f"--version={version}", name]]
+        if discover_tools:
+            expected += NIX_UPDATE + ["any-sync-tools"]
+        self.assertEqual((self.root / "nix-args").read_text().splitlines(), expected)
+
+    def test_newest_numeric_record_is_fetched_once_and_updated_as_one_group(self):
+        self.write_pin("any-sync-consensus", "0.13.3")
+        self.write_pin("any-sync-node", "0.13.6")
+        self.git("add", "pkgs/any-sync")
+        self.env["TOOLS_TAG_VERSION"] = "0.8.0"
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "curl-args").read_text().splitlines(),
+            ["--disable", "--fail", "--silent", "--show-error", "--connect-timeout", "10", "--max-time", "30", PROD_URL],
+        )
+        self.assert_update_calls()
+        self.assertEqual(self.output.read_text(), "changed=true\n")
+        self.assertEqual(self.git("diff", "--name-only").splitlines(), [
+            "pkgs/any-sync/any-sync-consensus.nix", "pkgs/any-sync/any-sync-node.nix",
+            "pkgs/any-sync/any-sync-tools.nix",
+        ])
+
+    def test_tools_only_change_requests_pull_request(self):
+        self.env["TOOLS_TAG_VERSION"] = "0.8.0"
         result = self.run_update()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), "changed=true\n")
-        self.assertEqual(self.calls.read_text().splitlines(), self.packages)
-        self.assertEqual((self.root / "pkgs/any-sync/any-sync-tools.nix").read_text(), 'version = "2";\n')
+        self.assertEqual(self.git("diff", "--name-only"), "pkgs/any-sync/any-sync-tools.nix")
+        self.assertEqual((self.package_dir / "any-sync-tools.nix").read_text(), 'version = "0.8.0";\n')
+        self.assert_update_calls()
 
     def test_unchanged_stack_does_not_request_pull_request(self):
         result = self.run_update()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text(), "changed=false\n")
-        self.assertEqual(self.calls.read_text().splitlines(), self.packages)
+        self.assert_update_calls()
+
+    def test_reconciles_stale_pr_branch_even_when_main_already_matches_prod(self):
+        branch = "automation/update-any-sync-stack-84-1"
+        self.git("switch", "-qc", branch)
+        self.write_pin("any-sync-node", "0.14.0")
+        self.write_pin("any-sync-tools", "0.8.0")
+        self.git("commit", "-qam", "Old pre-prod targets")
+        self.env["TOOLS_TAG_VERSION"] = "0.9.0"
+        before = self.git("rev-parse", "HEAD")
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_text(), "changed=true\n")
+        self.assertEqual(self.git("diff", "--name-only").splitlines(), [
+            "pkgs/any-sync/any-sync-node.nix", "pkgs/any-sync/any-sync-tools.nix",
+        ])
+        self.assertEqual((self.package_dir / "any-sync-node.nix").read_text(), 'version = "0.13.7";\n')
+        self.assertEqual((self.package_dir / "any-sync-tools.nix").read_text(), 'version = "0.9.0";\n')
+        self.assertEqual(self.git("branch", "--show-current"), branch)
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+
+    def assert_failed_before_nix(self, result, diagnostic):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(diagnostic, result.stderr)
+        self.assertFalse((self.root / "nix-args").exists())
+        self.assertFalse(self.output.exists())
+
+    def test_fetch_failure_does_not_update_packages(self):
+        self.env["FAIL_CURL"] = "true"
+        self.assert_failed_before_nix(self.run_update(), "timed out")
+
+    def test_rejects_bad_json_or_top_level_shape(self):
+        for response in ("", "{", "{}", "null", "[]", '{"latest":{}}', "{} {}"):
+            with self.subTest(response=response):
+                self.env["PROD_RESPONSE"] = response
+                self.assert_failed_before_nix(self.run_update(), "prod compatibility")
+
+    def test_rejects_ambiguous_newest_timestamp(self):
+        self.env["PROD_RESPONSE"] = json.dumps({"010": PROD_VERSIONS, "10": PROD_VERSIONS})
+        self.assert_failed_before_nix(self.run_update(), "ambiguous newest timestamp")
+
+    def test_rejects_invalid_newest_record_instead_of_falling_back(self):
+        for record in (None, [], {}):
+            with self.subTest(record=record):
+                self.env["PROD_RESPONSE"] = json.dumps({"2": PROD_VERSIONS, "10": record})
+                self.assert_failed_before_nix(self.run_update(), "prod compatibility")
+
+    def test_rejects_missing_or_invalid_required_version_before_any_update(self):
+        key = "pkg::any-sync-node"
+        incomplete = {name: version for name, version in PROD_VERSIONS.items() if name != key}
+        records = [incomplete] + [
+            PROD_VERSIONS | {key: invalid}
+            for invalid in (None, 123, [], "", "latest", "v1.2.3", "1.2", "1.2.3-rc.1", "1.2.3\n")
+        ]
+        for record in records:
+            with self.subTest(record=record):
+                self.env["PROD_RESPONSE"] = json.dumps({"2": PROD_VERSIONS, "10": record})
+                self.assert_failed_before_nix(self.run_update(), key)
 
     def test_failure_after_an_update_does_not_report_partial_success(self):
-        self.env["CHANGED_PACKAGES"] = "any-sync-consensus"
-        self.env["FAIL_PACKAGE"] = "any-sync-node"
-        result = self.run_update()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("update failed for any-sync-node", result.stderr)
-        self.assertFalse(self.output.exists())
-        self.assertEqual(self.calls.read_text().splitlines(), self.packages[:4])
+        for package in ("any-sync-node", "any-sync-tools"):
+            with self.subTest(package=package):
+                (self.root / "nix-args").unlink(missing_ok=True)
+                self.write_pin("any-sync-consensus", "0.13.3")
+                self.git("add", "pkgs/any-sync/any-sync-consensus.nix")
+                self.env["FAIL_PACKAGE"] = package
+                result = self.run_update()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"update failed for {package}", result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assert_update_calls(discover_tools=(package == "any-sync-tools"))
+                self.assertEqual(self.git("diff", "--name-only"), "pkgs/any-sync/any-sync-consensus.nix")
 
 
 class FindUpdateBranchTest(unittest.TestCase):
