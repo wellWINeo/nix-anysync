@@ -25,7 +25,7 @@ nixos/tests/any-sync-test.nix      # Integration test (2 VMs, full stack)
 maintainers/maintainer-list.nix    # Maintainer metadata
 docs/update-pkg.md                 # How to update package versions
 Makefile                           # Local build-all targets
-.github/                           # CI: daily version-check workflows per package
+.github/                           # CI: daily grouped prod stack updater
 ```
 
 ## Build System
@@ -97,8 +97,8 @@ Integration test in `nixos/tests/any-sync-test.nix`:
 
 ## CI/CD
 
-- 5 GitHub Actions workflows (one per package) run daily to check for upstream releases
-- New releases trigger issue creation with label `dependency-update`
+- One daily workflow proposes a grouped PR for the four versions in Anytype's newest prod compatibility record
+- `any-sync-tools` is pinned to `0.7.0` and updated manually only (see docs/update-pkg.md)
 - Binary cache publishing to AWS is performed by trusted GitHub Actions (see docs/binary-cache.md)
 
 ## External Dependencies (Runtime)

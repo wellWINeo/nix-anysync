@@ -61,7 +61,7 @@ jobs:
             echo '::error::Set PACKAGE_UPDATE_AUTHOR_NAME and PACKAGE_UPDATE_AUTHOR_EMAIL repository variables.'
             exit 1
           fi
-          git add -- pkgs/any-sync/any-sync-{consensus,coordinator,filenode,node,tools}.nix
+          git add -- pkgs/any-sync/any-sync-{consensus,coordinator,filenode,node}.nix
           git commit -m 'Update Any-Sync stack'
 
       - name: Check whether a push is needed
