@@ -98,6 +98,7 @@
               pkgs = nixpkgsFor.${system};
             in
             {
+              anytype-cli = pkgs.anytype-cli;
               any-sync-test = pkgs.callPackage ./nixos/tests/any-sync-test.nix {
                 inherit pkgs;
                 nixosModules = localModules;
